@@ -7,7 +7,7 @@ const { acquireLock, releaseLock } = require('../utils/lock');
 const writeAuditLog = async (userId, action, startDate, endDate, status, reason, details) => {
   try {
     await Log.create({
-      userId,
+      userId: userId || 0,
       action,
       startDate: startDate ? new Date(startDate) : null,
       endDate: endDate ? new Date(endDate) : null,
@@ -20,12 +20,29 @@ const writeAuditLog = async (userId, action, startDate, endDate, status, reason,
   }
 };
 
+// Strict Date string validation (YYYY-MM-DD)
+const isValidDateStr = (dateStr) => {
+  if (!dateStr || typeof dateStr !== 'string') return false;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  
+  const tempDate = new Date(dateStr);
+  if (isNaN(tempDate.getTime())) return false;
+  
+  // Ensure the date components match the input exactly (prevent 2026-02-31 converting to 2026-03-03)
+  const [year, month, day] = dateStr.split('-').map(Number);
+  return (
+    tempDate.getUTCFullYear() === year &&
+    tempDate.getUTCMonth() + 1 === month &&
+    tempDate.getUTCDate() === day
+  );
+};
+
 /**
- * Get all seed users
+ * Get all seed users (Public endpoint for demo selection)
  */
 const getUsers = async (req, res) => {
   try {
-    const { rows } = await db.query('SELECT * FROM users ORDER BY id ASC');
+    const { rows } = await db.query('SELECT id, name, email FROM users ORDER BY id ASC');
     res.json(rows);
   } catch (error) {
     console.error('Error fetching users:', error);
@@ -34,11 +51,11 @@ const getUsers = async (req, res) => {
 };
 
 /**
- * Get recent activity logs from MongoDB
+ * Get recent activity logs from MongoDB (Public for dashboard visibility)
  */
 const getLogs = async (req, res) => {
   try {
-    const logs = await Log.find().sort({ timestamp: -1 }).limit(50);
+    const logs = await Log.find().sort({ timestamp: -1 }).limit(30);
     res.json(logs);
   } catch (error) {
     console.error('Error fetching logs:', error);
@@ -47,13 +64,10 @@ const getLogs = async (req, res) => {
 };
 
 /**
- * Get all subscriptions of a user
+ * Get all subscriptions of the authenticated user
  */
 const getUserSubscriptions = async (req, res) => {
-  const userId = parseInt(req.params.userId);
-  if (isNaN(userId)) {
-    return res.status(400).json({ error: 'Invalid user ID' });
-  }
+  const userId = req.user.id; // Taken securely from JWT
 
   try {
     const { rows } = await db.query(
@@ -68,28 +82,28 @@ const getUserSubscriptions = async (req, res) => {
 };
 
 /**
- * Get a user's active subscription (incorporates Redis caching)
+ * Get the authenticated user's active subscription (incorporates Redis caching)
  */
 const getActiveSubscription = async (req, res) => {
-  const userId = parseInt(req.params.userId);
-  if (isNaN(userId)) {
-    return res.status(400).json({ error: 'Invalid user ID' });
-  }
-
+  const userId = req.user.id; // Taken securely from JWT
   const cacheKey = `cache:subscription:user:${userId}`;
 
   try {
     // 1. Try fetching from Redis Cache
-    const cachedData = await redisClient.get(cacheKey);
-    if (cachedData) {
-      const activeSub = JSON.parse(cachedData);
-      // Log fetch from cache (non-blocking audit log)
-      writeAuditLog(userId, 'FETCH_ACTIVE_CACHE', null, null, 'SUCCESS', 'NONE', { cached: true });
-      return res.json({ subscription: activeSub, source: 'cache' });
+    if (redisClient.isOpen) {
+      try {
+        const cachedData = await redisClient.get(cacheKey);
+        if (cachedData) {
+          const activeSub = JSON.parse(cachedData);
+          writeAuditLog(userId, 'FETCH_ACTIVE_CACHE', null, null, 'SUCCESS', 'NONE', { cached: true });
+          return res.json({ subscription: activeSub, source: 'cache' });
+        }
+      } catch (cacheErr) {
+        console.error('Redis cache get error (fail-open to DB):', cacheErr);
+      }
     }
 
-    // 2. Cache Miss: Query PostgreSQL
-    // Find subscription that includes today's date
+    // 2. Cache Miss / Redis Down: Query PostgreSQL
     const today = new Date().toISOString().split('T')[0];
     const queryText = `
       SELECT id, start_date::text, end_date::text, created_at 
@@ -102,11 +116,16 @@ const getActiveSubscription = async (req, res) => {
     const activeSub = rows.length > 0 ? rows[0] : null;
 
     // 3. Populate Redis Cache
-    // If found, cache it for 1 hour. If not found, cache "null" for 60 seconds to prevent DB dogpiling
-    if (activeSub) {
-      await redisClient.set(cacheKey, JSON.stringify(activeSub), { EX: 3600 });
-    } else {
-      await redisClient.set(cacheKey, JSON.stringify(null), { EX: 60 });
+    if (redisClient.isOpen) {
+      try {
+        if (activeSub) {
+          await redisClient.set(cacheKey, JSON.stringify(activeSub), { EX: 3600 });
+        } else {
+          await redisClient.set(cacheKey, JSON.stringify(null), { EX: 60 });
+        }
+      } catch (cacheErr) {
+        console.error('Redis cache set error:', cacheErr);
+      }
     }
 
     writeAuditLog(userId, 'FETCH_ACTIVE_DB', null, null, 'SUCCESS', 'NONE', { cached: false, found: !!activeSub });
@@ -118,59 +137,73 @@ const getActiveSubscription = async (req, res) => {
 };
 
 /**
- * Create a new subscription
- * Handles concurrency safety with Redis Distributed Locks & Postgres Row-level locking
+ * Create a new subscription for the authenticated user
+ * Concurrency protected by Redis Distributed Lock + PostgreSQL Row-level locking
  */
 const createSubscription = async (req, res) => {
-  const { userId, startDate, endDate } = req.body;
+  const userId = req.user.id; // Securely map from JWT context
+  const { startDate, endDate } = req.body;
 
-  if (!userId || !startDate || !endDate) {
-    return res.status(400).json({ error: 'Missing required fields: userId, startDate, endDate' });
+  // 1. Inputs Validation
+  if (!startDate || !endDate) {
+    return res.status(400).json({ error: 'Missing required fields: startDate and endDate' });
   }
 
-  const userInt = parseInt(userId);
-  if (isNaN(userInt)) {
-    return res.status(400).json({ error: 'Invalid user ID' });
+  if (!isValidDateStr(startDate) || !isValidDateStr(endDate)) {
+    return res.status(400).json({ error: 'Dates must be valid calendar dates in YYYY-MM-DD format.' });
   }
 
-  // Validate dates order
-  if (new Date(startDate) > new Date(endDate)) {
-    return res.status(400).json({ error: 'Start date cannot be after end date' });
+  const sDate = new Date(startDate);
+  const eDate = new Date(endDate);
+
+  if (sDate > eDate) {
+    return res.status(400).json({ error: 'Start date cannot be after end date.' });
+  }
+
+  // Optional check: restrict subscriptions starting in the far past (e.g. more than 30 days ago)
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const minStartDate = new Date(today);
+  minStartDate.setDate(minStartDate.getDate() - 30);
+  if (sDate < minStartDate) {
+    return res.status(400).json({ error: 'Cannot backdate subscriptions more than 30 days in the past.' });
   }
 
   // Log creation attempt in MongoDB
-  await writeAuditLog(userInt, 'CREATE_ATTEMPT', startDate, endDate, 'PENDING', 'NONE', { ip: req.ip });
+  await writeAuditLog(userId, 'CREATE_ATTEMPT', startDate, endDate, 'PENDING', 'NONE', { ip: req.ip });
 
-  // 1. Acquire Redis Distributed Lock (protects against concurrent API hits like double-clicks)
-  const lockToken = await acquireLock(userInt, 5000); // 5-second TTL
-  
-  if (!lockToken) {
-    // Conflict: Lock already exists
-    await writeAuditLog(userInt, 'CREATE_FAILURE_LOCK', startDate, endDate, 'FAILED', 'CONCURRENCY_LOCK', {
-      message: 'Redis distributed lock was active, request rejected.',
-    });
-    return res.status(429).json({
-      error: 'Another subscription action is currently in progress for this user. Please try again.',
-      concurrencyCode: 'REDIS_LOCK_ACTIVE',
-    });
+  // 2. Acquire Redis Distributed Lock (protection against double-clicks/duplicate API hits)
+  let lockToken = null;
+  if (redisClient.isOpen) {
+    lockToken = await acquireLock(userId, 5000); // 5s TTL
+    if (!lockToken) {
+      await writeAuditLog(userId, 'CREATE_FAILURE_LOCK', startDate, endDate, 'FAILED', 'CONCURRENCY_LOCK', {
+        message: 'Redis distributed lock was active, request rejected.',
+      });
+      return res.status(429).json({
+        error: 'Another subscription action is currently in progress for this account. Please wait.',
+        concurrencyCode: 'REDIS_LOCK_ACTIVE',
+      });
+    }
+  } else {
+    console.warn('Redis is down. Proceeding without Redis Distributed Lock (Postgres locking active).');
   }
 
   const pool = db.getPool();
   const pgClient = await pool.connect();
 
   try {
-    // 2. Start PostgreSQL Transaction
+    // 3. Start PostgreSQL Transaction
     await pgClient.query('BEGIN');
 
-    // 3. Acquire Row-level lock on the user row.
-    // This blocks any other transactions trying to create/modify subscriptions for this user ID.
-    const userLockResult = await pgClient.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userInt]);
+    // 4. Acquire Row-level lock on the user row.
+    // Serializes all subscription creations/updates for this specific user.
+    const userLockResult = await pgClient.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
     if (userLockResult.rows.length === 0) {
-      throw new Error(`User ID ${userInt} not found`);
+      throw new Error(`User ID ${userId} not found`);
     }
 
-    // 4. Overlap Verification
-    // Overlap math: S_new <= E_exist AND E_new >= S_exist
+    // 5. Overlap Verification
     const overlapQuery = `
       SELECT id, start_date::text, end_date::text 
       FROM subscriptions 
@@ -178,14 +211,14 @@ const createSubscription = async (req, res) => {
         AND start_date <= $3 
         AND end_date >= $2
     `;
-    const overlapResult = await pgClient.query(overlapQuery, [userInt, startDate, endDate]);
+    const overlapResult = await pgClient.query(overlapQuery, [userId, startDate, endDate]);
 
     if (overlapResult.rows.length > 0) {
       const overlappingSub = overlapResult.rows[0];
       // Overlap detected: rollback transaction
       await pgClient.query('ROLLBACK');
       
-      await writeAuditLog(userInt, 'CREATE_FAILURE_OVERLAP', startDate, endDate, 'FAILED', 'OVERLAP', {
+      await writeAuditLog(userId, 'CREATE_FAILURE_OVERLAP', startDate, endDate, 'FAILED', 'OVERLAP', {
         overlappingSubscription: overlappingSub,
       });
 
@@ -196,24 +229,26 @@ const createSubscription = async (req, res) => {
       });
     }
 
-    // 5. Create Subscription
+    // 6. Create Subscription
     const insertQuery = `
       INSERT INTO subscriptions (user_id, start_date, end_date) 
       VALUES ($1, $2, $3) 
       RETURNING id, user_id, start_date::text, end_date::text, created_at
     `;
-    const insertResult = await pgClient.query(insertQuery, [userInt, startDate, endDate]);
+    const insertResult = await pgClient.query(insertQuery, [userId, startDate, endDate]);
     const newSubscription = insertResult.rows[0];
 
-    // 6. Commit Transaction
+    // 7. Commit Transaction
     await pgClient.query('COMMIT');
 
-    // 7. Invalidate Active Subscription Cache in Redis
-    const cacheKey = `cache:subscription:user:${userInt}`;
-    await redisClient.del(cacheKey);
+    // 8. Invalidate Active Subscription Cache in Redis
+    if (redisClient.isOpen) {
+      const cacheKey = `cache:subscription:user:${userId}`;
+      await redisClient.del(cacheKey);
+    }
 
     // Audit Success
-    await writeAuditLog(userInt, 'CREATE_SUCCESS', startDate, endDate, 'SUCCESS', 'NONE', {
+    await writeAuditLog(userId, 'CREATE_SUCCESS', startDate, endDate, 'SUCCESS', 'NONE', {
       subscriptionId: newSubscription.id,
     });
 
@@ -223,7 +258,7 @@ const createSubscription = async (req, res) => {
     });
 
   } catch (error) {
-    // Rollback on any system error
+    // Rollback on database or system error
     try {
       await pgClient.query('ROLLBACK');
     } catch (rbErr) {
@@ -232,18 +267,20 @@ const createSubscription = async (req, res) => {
 
     console.error('Error creating subscription:', error);
 
-    await writeAuditLog(userInt, 'CREATE_FAILURE_ERROR', startDate, endDate, 'FAILED', 'SYSTEM_ERROR', {
+    await writeAuditLog(userId, 'CREATE_FAILURE_ERROR', startDate, endDate, 'FAILED', 'SYSTEM_ERROR', {
       error: error.message,
     });
 
-    return res.status(500).json({ error: error.message || 'Internal server error during subscription creation.' });
+    return res.status(500).json({ error: 'Internal server error during subscription creation.' });
 
   } finally {
     // Release pg client back to pool
     pgClient.release();
 
-    // 8. Always release the Redis lock
-    await releaseLock(userInt, lockToken);
+    // 9. Always release the Redis lock
+    if (redisClient.isOpen && lockToken) {
+      await releaseLock(userId, lockToken);
+    }
   }
 };
 
